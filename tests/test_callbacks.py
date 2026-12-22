@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import time
+import weakref
 from threading import Thread
 
 import pytest
@@ -88,6 +89,88 @@ def test_keyword_args_and_generalized_unpacking():
         else "'expected_name' to Python object "
         "(#define PYBIND11_DETAILED_ERROR_MESSAGES or compile in debug mode for details)"
     )
+
+
+def test_args_unpacking_of():
+    def f(*args):
+        return args
+
+    class Tup(tuple):
+        __slots__ = ()
+
+        def __iter__(self):
+            return iter((7,))
+
+    class Lst(list):
+        def __iter__(self):
+            return iter((8,))
+
+    big = tuple(range(20))  # more than the inline argument capacity
+    assert m.test_args_unpacking_of(f, ()) == (0,)
+    assert m.test_args_unpacking_of(f, []) == (0,)
+    assert m.test_args_unpacking_of(f, (1, 2)) == (0, 1, 2, 1, 2)
+    assert m.test_args_unpacking_of(f, [1, 2]) == (0, 1, 2, 1, 2)
+    assert m.test_args_unpacking_of(f, big) == (0, *big, *big)
+    assert m.test_args_unpacking_of(f, list(big)) == (0, *big, *big)
+    assert m.test_args_unpacking_of(f, range(2)) == (0, 0, 1, 0, 1)
+    assert m.test_args_unpacking_of(f, Tup((1, 2))) == (0, 7, 7)
+    assert m.test_args_unpacking_of(f, Lst((1, 2))) == (0, 8, 8)
+    with pytest.raises(TypeError):
+        m.test_args_unpacking_of(f, 1)
+
+
+@pytest.mark.skipif("env.GRAALPY", reason="Cannot reliably trigger GC")
+def test_dict_unpacking_item_life_support():
+    # py::dict iteration hands the argument collector borrowed references, and the key is
+    # turned into a str before the value is borrowed for the call, so a __str__ that clears
+    # the dict drops the only owner of the value while the collector still points at it.
+    destroyed = []
+
+    class TrackedStr(str):
+        def __del__(self):
+            destroyed.append(None)
+
+    class ClearDictOnStr:
+        def __str__(self):
+            kwargs.clear()
+            pytest.gc_collect()
+            assert not destroyed
+            return "a"
+
+    def f(**kw):
+        return kw
+
+    kwargs = {ClearDictOnStr(): TrackedStr("value")}
+
+    assert m.test_dict_unpacking_of(f, kwargs) == {"a": "value"}
+
+
+@pytest.mark.skipif(
+    not hasattr(m, "NativeStrKey"), reason="Requires CPython type slots"
+)
+def test_dict_unpacking_keeps_native_key_alive():
+    def clear_dict():
+        kwargs.clear()
+        pytest.gc_collect()
+        assert key_ref() is not None
+        return "a"
+
+    key = m.NativeStrKey(clear_dict)
+    key_ref = weakref.ref(key)
+    kwargs = {key: "value"}
+    del key  # The dict now holds the only strong reference.
+
+    assert m.test_dict_unpacking_of(lambda **kw: kw, kwargs) == {"a": "value"}
+
+
+def test_dict_unpacking_converts_str_subclass_keys():
+    class RenamedKey(str):
+        def __str__(self):
+            return "new_name"
+
+    assert m.test_dict_unpacking_of(lambda **kw: kw, {RenamedKey("old_name"): 1}) == {
+        "new_name": 1
+    }
 
 
 @pytest.mark.skipif("env.GRAALPY", reason="Cannot reliably trigger GC")

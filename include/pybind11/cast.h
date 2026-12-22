@@ -1563,7 +1563,9 @@ struct handle_type_name<tuple_accessor> {
 
 template <typename type>
 struct pyobject_caster {
-    template <typename T = type, enable_if_t<std::is_same<T, handle>::value, int> = 0>
+    template <typename T = type,
+              enable_if_t<std::is_base_of<handle, T>::value && !std::is_base_of<object, T>::value,
+                          int> = 0>
     pyobject_caster() : value() {}
 
     // `type` may not be default constructible (e.g. frozenset, anyset).  Initializing `value`
@@ -1571,7 +1573,9 @@ struct pyobject_caster {
     template <typename T = type, enable_if_t<std::is_base_of<object, T>::value, int> = 0>
     pyobject_caster() : value(reinterpret_steal<type>(handle())) {}
 
-    template <typename T = type, enable_if_t<std::is_same<T, handle>::value, int> = 0>
+    template <typename T = type,
+              enable_if_t<std::is_base_of<handle, T>::value && !std::is_base_of<object, T>::value,
+                          int> = 0>
     bool load(handle src, bool /* convert */) {
         value = src;
         return static_cast<bool>(value);
@@ -2374,6 +2378,34 @@ private:
         if (!ap) {
             return;
         }
+        // GraalPy always uses the iterator: PySequence_Fast_ITEMS can return null there.
+#if defined(PYBIND11_HAS_DIRECT_STRUCT_ACCESS) && !defined(GRAALVM_PYTHON)
+        // Exact types only: a subclass can override __iter__.
+        bool fast = PyTuple_CheckExact(ap.ptr());
+#    if !defined(Py_GIL_DISABLED)
+        // No Python code runs in the loop below, so the list cannot change under the GIL.
+        fast = fast || PyList_CheckExact(ap.ptr());
+#    endif
+        if (fast) {
+            const auto n = static_cast<size_t>(PySequence_Fast_GET_SIZE(ap.ptr()));
+            PyObject **items = PySequence_Fast_ITEMS(ap.ptr());
+            m_args.reserve(m_args.size() + n);
+            for (size_t i = 0; i < n; ++i) {
+                m_args.push_back_borrow(items[i]);
+            }
+            return;
+        }
+#elif !defined(GRAALVM_PYTHON)
+        // Function calls, but cheaper than the iterator protocol.
+        if (PyTuple_CheckExact(ap.ptr())) {
+            const ssize_t n = PyTuple_Size(ap.ptr());
+            m_args.reserve(m_args.size() + static_cast<size_t>(n));
+            for (ssize_t i = 0; i < n; ++i) {
+                m_args.push_back_borrow(PyTuple_GetItem(ap.ptr(), i));
+            }
+            return;
+        }
+#endif
         for (auto a : ap) {
             m_args.push_back_borrow(a.ptr());
         }
@@ -2416,7 +2448,12 @@ private:
         }
         assert(names_list);
         for (auto &&k : reinterpret_borrow<dict>(kp)) {
-            auto name = str(k.first);
+            // `py::dict` iteration yields borrowed references. Calling `str()` on the key can
+            // remove the entry, so retain the key through conversion and the value until m_args
+            // takes its own reference.
+            const auto key = reinterpret_borrow<object>(k.first);
+            const auto value = reinterpret_borrow<object>(k.second);
+            auto name = str(handle(key)); // Call __str__ even for a str subclass.
             if (names_list.contains(name)) {
 #if !defined(PYBIND11_DETAILED_ERROR_MESSAGES)
                 multiple_values_error();
@@ -2425,7 +2462,7 @@ private:
 #endif
             }
             names_list.append(std::move(name));
-            m_args.push_back_borrow(k.second.ptr());
+            m_args.push_back_borrow(value.ptr());
         }
     }
 
