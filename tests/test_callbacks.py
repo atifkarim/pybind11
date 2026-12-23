@@ -65,6 +65,28 @@ def test_keyword_args_and_generalized_unpacking():
         {"key": "value", "a": 1, "b": 2, "c": 3, "d": 4, "e": 5},
     )
 
+    # * unpacking after a keyword is still positional
+    assert m.test_unpacking_after_keyword(f) == (
+        (0, 2, 3, 6),
+        {"x": 1, "y": 4, "z": 5},
+    )
+
+    assert m.test_range_unpacking_after_keyword(f) == (
+        ((0, 2, 3), {"x": 1, "y": 4}),
+        ((2, 3, 6), {"x": 1}),
+    )
+
+    # Keyword and unpacking arguments that are lvalues
+    assert m.test_unpacking_saved_arguments(f) == (
+        ((), {"x": 1}),
+        ((2, 3), {}),
+        ((), {"z": 5}),
+        ((2, 3), {"x": 1, "y": 4, "z": 5}),
+    )
+
+    # A subclass of py::arg_v with its own caster is positional
+    assert m.test_unpacking_derived_arg_v(f) == ((9, 2, 3), {"y": 4})
+
     with pytest.raises(TypeError) as excinfo:
         m.test_unpacking_error1(f)
     assert "Got multiple values for keyword argument" in str(excinfo.value)
@@ -117,6 +139,32 @@ def test_args_unpacking_of():
     assert m.test_args_unpacking_of(f, Lst((1, 2))) == (0, 8, 8)
     with pytest.raises(TypeError):
         m.test_args_unpacking_of(f, 1)
+
+
+def test_range_unpacking():
+    def f(*args, **kwargs):
+        return args, kwargs
+
+    assert m.test_range_unpacking(f, 0) == (("x", None, 7, 8, 9), {"k": 1})
+    assert m.test_range_unpacking(f, 2) == (
+        (0.0, 1.0, "x", "1", "0", None, 7, 8, 9),
+        {"k": 1},
+    )
+    # More than the inline argument capacity
+    args, kwargs = m.test_range_unpacking(f, 20)
+    assert args[:20] == tuple(float(i) for i in range(20))
+    assert args[20:] == ("x", *(str(i) for i in reversed(range(20))), None, 7, 8, 9)
+    assert kwargs == {"k": 1}
+
+    # Rvalue elements keep their value category, so move-only elements work
+    args, kwargs = m.test_range_unpacking_move_only(f)
+    assert [a.value for a in args] == [0, 1]
+
+    # A size() that is not a count gives no reserve hint
+    assert m.test_range_unpacking_shape_size(f) == ((1, 2), {})
+
+    with pytest.raises(RuntimeError, match="Unable to convert call argument"):
+        m.test_range_unpacking_error(f)
 
 
 @pytest.mark.skipif("env.GRAALPY", reason="Cannot reliably trigger GC")

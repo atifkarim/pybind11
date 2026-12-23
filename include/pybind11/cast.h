@@ -2272,13 +2272,49 @@ private:
     std::tuple<make_caster<Args>...> argcasters;
 };
 
+/// Marks a C++ range for element-wise expansion in a Python call. See `unpack`.
+template <typename Range>
+struct unpack_proxy {
+    Range &&range;
+};
+
+// Call argument categories, which must match the unpacking_collector::process overloads. Unlike
+// is_keyword and the related traits in pytypes.h, these ignore cv and reference qualifiers, so an
+// lvalue (for example a saved `"x"_a = 1`) keeps its category. Exact matches also permit an
+// argument that is a reference to an incomplete type.
+template <typename T>
+using call_arg_is_s_unpacking = any_of<std::is_same<args_proxy, remove_cvref_t<T>>,
+                                       is_instantiation<unpack_proxy, remove_cvref_t<T>>>;
+template <typename T>
+using call_arg_is_ds_unpacking = std::is_same<kwargs_proxy, remove_cvref_t<T>>;
+template <typename T>
+using call_arg_is_keyword_or_ds
+    = any_of<std::is_same<arg_v, remove_cvref_t<T>>, call_arg_is_ds_unpacking<T>>;
+template <typename T>
+using call_arg_is_positional = none_of<call_arg_is_keyword_or_ds<T>, call_arg_is_s_unpacking<T>>;
+
+PYBIND11_NAMESPACE_END(detail)
+
+/** \rst
+    Pass each element of a C++ range as one positional argument of a Python call:
+    ``f(py::unpack(vec))`` gives the same result as ``f(vec[0], vec[1], ...)``. No
+    intermediate ``tuple`` is made. Use the result only as a direct call argument,
+    because it refers to ``range``.
+\endrst */
+template <typename Range>
+detail::unpack_proxy<Range> unpack(Range &&range) {
+    return {std::forward<Range>(range)};
+}
+
+PYBIND11_NAMESPACE_BEGIN(detail)
+
 // [workaround(intel)] Separate function required here
 // We need to put this into a separate function because the Intel compiler
 // fails to compile enable_if_t<!all_of<is_positional<Args>...>::value>
 // (tested with ICC 2021.1 Beta 20200827).
 template <typename... Args>
 constexpr bool args_has_keyword_or_ds() {
-    return any_of<is_keyword_or_ds<Args>...>::value;
+    return any_of<call_arg_is_keyword_or_ds<Args>...>::value;
 }
 
 /// Helper class which collects positional, keyword, * and ** arguments for a Python function call
@@ -2303,11 +2339,20 @@ public:
         if (args_has_keyword_or_ds<Ts...>()) {
             list names_list;
 
-            // collect_arguments guarantees this can't be constructed with kwargs before the last
-            // positional so we don't need to worry about Ts... being in anything but normal python
-            // order.
+            // collect_arguments guarantees that plain positional arguments precede keywords, but
+            // * unpacking can follow a keyword. Vectorcall needs all positional arguments first,
+            // so collect in two passes. Each value is forwarded twice, but only one pass uses it.
             using expander = int[];
-            (void) expander{0, (process(names_list, std::forward<Ts>(values)), 0)...};
+            (void) expander{0,
+                            (process_if(negation<call_arg_is_keyword_or_ds<Ts>>(),
+                                        names_list,
+                                        std::forward<Ts>(values)),
+                             0)...};
+            (void) expander{
+                0,
+                // NOLINTNEXTLINE(bugprone-use-after-move)
+                (process_if(call_arg_is_keyword_or_ds<Ts>(), names_list, std::forward<Ts>(values)),
+                 0)...};
 
             m_names = reinterpret_steal<tuple>(PyList_AsTuple(names_list.ptr()));
         } else {
@@ -2358,9 +2403,21 @@ public:
     }
 
 private:
+    template <typename T>
+    void process_if(std::true_type, list &names_list, T &&x) {
+        process(names_list, std::forward<T>(x));
+    }
+    template <typename T>
+    void process_if(std::false_type, list & /*names_list*/, T && /*x*/) {}
+
     // normal argument, possibly needing conversion
     template <typename T>
     void process(list & /*names_list*/, T &&x) {
+        process_positional(std::forward<T>(x));
+    }
+
+    template <typename T>
+    void process_positional(T &&x) {
         handle h = detail::make_caster<T>::cast(std::forward<T>(x), policy, {});
         if (!h) {
 #if !defined(PYBIND11_DETAILED_ERROR_MESSAGES)
@@ -2372,6 +2429,34 @@ private:
         }
         m_args.push_back_steal(h.ptr()); // cast returns a new reference
     }
+
+    // py::unpack: each element is a normal argument
+    template <typename Range>
+    void process(list & /*names_list*/, detail::unpack_proxy<Range> up) {
+        reserve_for(up.range, 0);
+        for (auto &&value : up.range) {
+            // The keyword and unpacking overloads of process() must not see an element: the
+            // constructor did not count it as a keyword.
+            static_assert(call_arg_is_positional<decltype(value)>::value,
+                          "py::unpack: the elements of the range must be positional arguments, "
+                          "not keywords or */** unpacking");
+            // Keep the value category, so an rvalue element (for example a move-only type) is
+            // moved and an lvalue element is not.
+            // A proxy element (for example from a non-const std::vector<bool>) is not supported:
+            // the caster lookup uses the proxy type.
+            process_positional(std::forward<decltype(value)>(value));
+        }
+    }
+
+    // The cast is in the constraint: a size() that is not a count (for example a shape) gives no
+    // reserve hint.
+    template <typename Range>
+    auto reserve_for(const Range &range, int)
+        -> decltype(void(static_cast<size_t>(range.size()))) {
+        m_args.reserve(m_args.size() + static_cast<size_t>(range.size()));
+    }
+    template <typename Range>
+    void reserve_for(const Range &, long) {}
 
     // * unpacking
     void process(list & /*names_list*/, detail::args_proxy ap) {
@@ -2497,10 +2582,11 @@ template <return_value_policy policy, typename... Args>
 unpacking_collector<policy> collect_arguments(Args &&...args) {
     // Following argument order rules for generalized unpacking according to PEP 448
     static_assert(
-        constexpr_last<is_positional, Args...>() < constexpr_first<is_keyword_or_ds, Args...>(),
+        constexpr_last<call_arg_is_positional, Args...>()
+            < constexpr_first<call_arg_is_keyword_or_ds, Args...>(),
         "Invalid function call: positional args must precede keywords and */** unpacking;");
-    static_assert(constexpr_last<is_s_unpacking, Args...>()
-                      < constexpr_first<is_ds_unpacking, Args...>(),
+    static_assert(constexpr_last<call_arg_is_s_unpacking, Args...>()
+                      < constexpr_first<call_arg_is_ds_unpacking, Args...>(),
                   "Invalid function call: * unpacking must precede ** unpacking");
     return unpacking_collector<policy>(std::forward<Args>(args)...);
 }
